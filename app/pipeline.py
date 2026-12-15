@@ -27,7 +27,7 @@ def run_for_user(user: dict, send: bool = True, force: bool = False, mode: str =
         summary = swim.build_summary(user)
         text, generator = swim.briefing_text(summary, mode=mode), "rules-swim"
         try:
-            png = charts_swim.render_card(summary)
+            png = charts_swim.render_card(summary, mode=mode)
         except Exception as e:  # noqa: BLE001
             log.warning("swim chart render failed for %s: %s", user["name"], e)
     else:

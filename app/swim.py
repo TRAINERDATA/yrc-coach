@@ -189,7 +189,10 @@ def session_plan(summary: dict) -> dict:
     v, t = summary["volume"], summary["trend"]
     fz = summary["fitness"]["fat_zone"]
     notes = f"{summary['user'].get('diet_notes') or ''} {summary['user'].get('goal') or ''}"
-    beginner = "초보" in notes or "처음" in notes or v["sessions_28d" if "sessions_28d" in v else "sessions_last28"] < 6
+    n28 = v["sessions_last28"]
+    # 최근 4주에 10회 이상, 회당 평균 1,000m 이상이면 메모에 '초보'가 남아 있어도 일반 세트로 올린다
+    graduated = n28 >= 10 and v["last28_m"] / n28 >= 1000
+    beginner = not graduated and ("초보" in notes or "처음" in notes or n28 < 6)
     if v["sessions_last28"]:
         base_m = max(600, min(2500, round((v["last28_m"] / max(v["sessions_last28"], 1)) / 100) * 100))
     else:
@@ -236,8 +239,8 @@ def session_plan(summary: dict) -> dict:
                      and t["pace100_last14_s"] <= t["pace100_prev14_s"] - 3)
     if readiness == "good" and pm.startswith("인터벌"):
         if yesterday_hard:
-            pm = f"지속 · 자유형/평영 교대 {base_m + 100}m · 심박 {fz[0]}~{fz[1]} (어제 강도가 높아 오늘은 인터벌 대신 지속)"
-            adjust.append("어제 심박이 높아 인터벌 보류")
+            pm = f"지속 · 자유형/평영 교대 {base_m + 100}m · 심박 {fz[0]}~{fz[1]} (전날 강도가 높아 인터벌 대신 지속)"
+            adjust.append("전날 심박이 높아 인터벌 보류")
         elif load_high:
             pm = f"지속 · 자유형 {base_m + 100}m 쉬지 않고 · 심박 {fz[0]}~{fz[1]} (최근 훈련량이 많아 인터벌 한 번 줄임)"
             adjust.append("최근 4회 이상 또는 훈련량 급증 → 인터벌 보류")
@@ -245,8 +248,8 @@ def session_plan(summary: dict) -> dict:
             pm = pm.replace("100m×8", "100m×10")
             adjust.append("최근 2주 페이스 향상 → 인터벌 2세트 추가")
     if readiness == "good" and yesterday_hard and not pm.startswith(("인터벌", "지속", "장거리")) and wd != 6:
-        adjust.append("어제 강도 높음 → 오늘은 심박 대화 가능한 강도 유지")
-        am = f"지속 · 편한 페이스 {max(500, base_m - 200)}m · 심박 {fz[0]} 이하 (어제 고강도)"
+        adjust.append("전날 강도 높음 → 대화 가능한 강도 유지")
+        am = f"지속 · 편한 페이스 {max(500, base_m - 200)}m · 심박 {fz[0]} 이하 (전날 고강도)"
 
     week_lines = []
     for d in range(wd + 1, 7):
@@ -286,91 +289,129 @@ def efficiency_plan(summary: dict) -> dict:
 
 
 # ---------------- 브리핑 글 ----------------
+def plan_steps(text: str) -> tuple:
+    """세트 문장을 (제목, [단계]) 로 나눈다. ' · ' 가 큰 구분, ' + ' 가 세트 안의 순서."""
+    parts = [p.strip() for p in text.split(" · ") if p.strip()]
+    if not parts:
+        return "", []
+    title, rest = parts[0], parts[1:]
+    paren = ""
+    if " (" in title and title.endswith(")"):
+        title, paren = title.split(" (", 1)
+        paren = paren[:-1]
+    steps = [x.strip() for p in rest for x in p.split(" + ") if x.strip()]
+    if paren:
+        steps.insert(0, paren)
+    return title, steps
+
+
+def clip(s: str, width: int) -> str:
+    """화면 폭 기준 자르기 (한글 2칸, 그 외 1칸)."""
+    n = 0
+    for i, ch in enumerate(s):
+        n += 2 if ord(ch) > 0x2E7F else 1
+        if n > width:
+            return s[:i].rstrip() + "…"
+    return s
+
+
 def _session_line(y: dict) -> str:
-    s = f"{y['m']:,}m {y['time_min']}분 · 100m {y['pace100']}"
+    s = f"{y['m']:,}m · {y['time_min']}분 · 100m {y['pace100']}"
     if y.get("avg_hr"):
-        s += f" ♥{y['avg_hr']}"
+        s += f" · ♥{y['avg_hr']}"
     if y.get("spl"):
-        s += f" · 25m당 {y['spl']}스트로크"
+        s += f" · {y['spl']}스트로크"
     if y.get("kcal"):
         s += f" · {y['kcal']}kcal"
     return s
 
 
+def _plan_lines(tag: str, text: str) -> list:
+    title, steps = plan_steps(text)
+    numbered = len(steps) > 1 and title in ("인터벌", "피라미드", "기술", "자유형 집중")
+    out = [f"{tag}  {title}"]
+    for i, st in enumerate(steps):
+        out.append(f"   {i + 1}. {st}" if numbered else f"   · {st}")
+    return out
+
+
 def briefing_text(summary: dict, mode: str = "morning") -> str:
     v, r = summary["volume"], summary["recovery"]
     d = summary["date"]
-    ready = {"good": "좋음", "caution": "주의", "rest": "휴식"}[r["readiness"]]
+    md = f"{int(d[5:7])}/{int(d[8:10])} ({summary['weekday']})"
     ef = efficiency_plan(summary)
-    lines = []
+    L = []
 
     if mode == "evening":
-        head = f"🌙 {int(d[5:7])}/{int(d[8:10])}({summary['weekday']}) 저녁 수영 브리핑"
-        lines.append(head)
+        tm = tomorrow_summary(summary)
+        sp, diet = session_plan(tm), diet_plan(tm)
+        L.append(f"🌙 {md} EVENING BRIEF")
+        L.append("")
+        L.append("▍오늘 기록")
         ts = summary.get("today_sessions") or []
         if ts:
-            lines.append("오늘 " + " / ".join(_session_line(y) for y in ts[:2]))
-            total_kcal = sum(y.get("kcal") or 0 for y in ts)
-            if total_kcal:
-                lines.append(f"오늘 소모 {total_kcal:,}kcal · 저녁은 단백질 위주 소량, 야식 금지")
+            L += [_session_line(y) for y in ts[:2]]
         else:
-            lines.append("오늘 수영 기록이 아직 없어요 (단축어가 22:30에 보냅니다)")
-        lines.append("")
-        tm = tomorrow_summary(summary)
-        sp = session_plan(tm)
-        lines.append(f"🌅 내일 아침: {sp['am']}")
-        lines.append(f"🌙 내일 저녁: {sp['pm']}")
+            L.append("아직 들어온 수영 기록이 없습니다 (단축어 전송 후 반영)")
+        L.append("")
+        L.append("▍내일의 세트")
+        L += _plan_lines("AM", sp["am"]) + _plan_lines("PM", sp["pm"])
+        if sp.get("adjust"):
+            L.append("조정: " + " / ".join(sp["adjust"]))
         if ef.get("spl"):
-            lines.append(f"🏊 효율: 25m당 {ef['spl']}스트로크 → 목표 {ef['target']} · 내일 첫 100m는 스트로크 세면서")
-        diet = diet_plan(tm)
-        m = diet["meals"]
-        lines.append(f"🍽 내일 {diet['target_kcal']:,}kcal (아침 {diet['split']['아침']} · 점심 {diet['split']['점심']} · 저녁 {diet['split']['저녁']})")
-        lines.append(f"아침 {m['아침']} / 저녁 {m['저녁']}")
-        lines.append(f"⚖️ 이번 주 {v['last7_m']:,}m · {v['kcal_last7']:,}kcal 소모")
-        return "\n".join(lines)
+            L.append(f"🏊 효율 {ef['spl']} → 목표 {ef['target']}스트로크/25m · 첫 100m는 스트로크 세면서")
+        L.append("")
+        L.append(f"🍽 내일 {diet['target_kcal']:,}kcal · 아침 {diet['split']['아침']} / 점심 {diet['split']['점심']} / 저녁 {diet['split']['저녁']}")
+        L.append(f"최근 7일 {v['last7_m']:,}m · {v['kcal_last7']:,}kcal")
+        return "\n".join(L)
 
-    ready_emoji = {"good": "😊", "caution": "🙂", "rest": "😴"}[r["readiness"]]
-    head = f"🏊‍♂️ {int(d[5:7])}/{int(d[8:10])}({summary['weekday']}) 수영 브리핑 · 컨디션 {ready} {ready_emoji}"
-    if r["flags"]:
-        head += f" · {r['flags'][0]}"
-    lines.append(head)
+    sp, diet = session_plan(summary), diet_plan(summary)
+    ready = {"good": "READY", "caution": "EASY DAY", "rest": "REST"}[r["readiness"]]
     _t = date.fromisoformat(d)
     _mon = _t - timedelta(days=_t.weekday())
     _active = {x["date"] for x in (summary.get("recent_sessions") or [])}
-    stamps = "".join("🏊" if (_mon + timedelta(days=i)).isoformat() in _active else ("⬜" if _mon + timedelta(days=i) > _t else "▫️") for i in range(7))
-    lines.append(f"📅 이번 주 출석 {stamps} {sum(1 for i in range(7) if (_mon + timedelta(days=i)).isoformat() in _active)}/7")
+    n_week = sum(1 for i in range(7) if (_mon + timedelta(days=i)).isoformat() in _active)
+    status = f"{ready} · 이번 주 {n_week}/7일"
+    if (summary.get("streak_days") or 0) >= 2:
+        status += f" · {summary['streak_days']}일 연속"
+    if r["flags"]:
+        status += f" · {r['flags'][0]}"
+    L.append(f"🏊 {md} SWIM BRIEF")
+    L.append(status)
+    L.append("")
     ys = summary.get("yesterday_sessions") or []
     if ys:
-        lines.append("어제 " + " / ".join(_session_line(y) for y in ys[:2]))
+        L.append("▍어제")
+        L += [_session_line(y) for y in ys[:2]]
+        L.append("")
     elif summary["data_points"]["sessions_56d"] == 0:
-        lines.append("아직 수영 기록이 없어요. 단축어가 데이터를 보내면 여기에 나옵니다")
-    lines.append("")
-    sp = session_plan(summary)
-    lines.append(f"🌅 아침: {sp['am']}")
-    lines.append(f"🌙 저녁: {sp['pm']}")
+        L.append("아직 수영 기록이 없습니다. 단축어가 데이터를 보내면 여기에 나옵니다")
+        L.append("")
+    L.append("▍오늘의 세트")
+    L += _plan_lines("AM", sp["am"]) + _plan_lines("PM", sp["pm"])
     if sp.get("adjust"):
-        lines.append("🔧 조정: " + " / ".join(sp["adjust"]))
+        L.append("조정: " + " / ".join(sp["adjust"]))
+    L.append("")
+    L.append("▍포커스")
     if ef.get("spl"):
-        trend = f" ({'+' if ef['delta'] >= 0 else ''}{ef['delta']} vs 2주 전)" if ef.get("delta") is not None else ""
-        lines.append(f"🏊 효율: 25m당 {ef['spl']}스트로크{trend} → 목표 {ef['target']} · {ef['status']}")
-        lines.append(f"💡 {ef['tip']}")
+        trend = f" ({'+' if ef['delta'] >= 0 else ''}{ef['delta']})" if ef.get("delta") is not None else ""
+        L.append(f"효율 {ef['spl']}{trend} → 목표 {ef['target']}스트로크/25m · {ef['status']}")
+        L.append(ef["tip"])
     elif sp.get("beginner"):
-        lines.append("💡 초보 2주 적응기: 거리보다 '물에서 편해지기'. 숨이 차면 바로 쉬고, 평영으로 바꿔도 됩니다")
-    diet = diet_plan(summary)
+        L.append("효율 기록 대기 중. 거리보다 물에서 편해지기. 숨이 차면 바로 쉬고 평영으로 바꿔도 됩니다")
+    else:
+        L.append("효율 기록 대기 중. 25m마다 스트로크 수를 세어 보세요")
+    L.append("")
     m = diet["meals"]
-    kcal_line = f"🍽 오늘 {diet['target_kcal']:,}kcal · 단백질 {diet['protein_g']}g (아침 {diet['split']['아침']} · 점심 {diet['split']['점심']} · 저녁 {diet['split']['저녁']})"
-    if not diet["personalized"]:
-        kcal_line += " (키·체중 입력 전 기본값)"
-    lines.append(kcal_line)
-    lines.append(f"아침 {m['아침']}")
-    lines.append(f"점심 {m['점심']}")
-    lines.append(f"저녁 {m['저녁']}")
-    lines.append("📌 " + diet["notes"][date.fromisoformat(d).toordinal() % len(diet["notes"])])
-    if sp["week_lines"]:
-        lines.append("📅 " + " · ".join(sp["week_lines"]))
-    tail = f"⚖️ 이번 주 {v['last7_m']:,}m · {v['min_last7']}분 · {v['kcal_last7']:,}kcal 소모"
+    L.append(f"🍽 {diet['target_kcal']:,}kcal · 단백질 {diet['protein_g']}g" + ("" if diet["personalized"] else " (기본값)"))
+    L.append(f"아침 {m['아침']}")
+    L.append(f"점심 {m['점심']}")
+    L.append(f"저녁 {m['저녁']}")
+    L.append("")
+    tail = f"최근 7일 {v['last7_m']:,}m · {v['min_last7']}분 · {v['kcal_last7']:,}kcal"
     if diet.get("to_goal_kg") is not None:
-        tail += f" · 목표까지 {diet['to_goal_kg']}kg (주 0.5kg 기준 {diet['weeks_to_goal']}주)"
-    lines.append(tail)
-    lines.append("오늘도 물살 가르기 화이팅! 💪🌊")
-    return "\n".join(lines)
+        tail += f" · 목표까지 {diet['to_goal_kg']}kg"
+    L.append(tail)
+    if sp["week_lines"]:
+        L.append("남은 주: " + " · ".join(sp["week_lines"]))
+    return "\n".join(L)

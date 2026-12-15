@@ -54,3 +54,31 @@ def test_tomorrow_uses_today_as_yesterday():
     t = swim.tomorrow_summary(s)
     assert t["date"] == "2026-12-15"
     assert t["yesterday_sessions"] == [{"avg_hr": 160}]
+
+
+def test_plan_steps_splits_title_and_sets():
+    title, steps = swim.plan_steps("인터벌 · 워밍업 200m + 자유형 100m×8 (2'04\", 휴식 20초) + 평영 200m 쿨다운")
+    assert title == "인터벌" and len(steps) == 3 and steps[1].startswith("자유형 100m×8")
+    title, steps = swim.plan_steps("휴식 (주 1회는 완전히 쉬어야 합니다)")
+    assert title == "휴식" and steps == ["주 1회는 완전히 쉬어야 합니다"]
+
+
+def test_beginner_note_graduates_with_enough_volume():
+    s = _summary("2026-12-14")
+    s["user"]["diet_notes"] = "수영 초보(처음 시작)"
+    assert swim.session_plan(s)["beginner"] is True          # 4주 8회: 아직 초보 세트
+    s["volume"].update({"sessions_last28": 12, "last28_m": 15000})
+    assert swim.session_plan(s)["beginner"] is False         # 4주 12회 · 회당 1,250m: 일반 세트
+
+
+def test_card_renders_morning_and_evening():
+    import os
+    os.environ.setdefault("DB_PATH", str(ROOT / "data" / "test_card.db"))
+    from datetime import date
+    from app import charts_swim, db
+    db.init()
+    u = db.add_user("카드테스트", "none", sport="swim", age=28, weight_kg=90, height_cm=176, sex="M", target_weight_kg=82)
+    summary = swim.build_summary(u, today=date(2026, 12, 15))
+    for mode in ("morning", "evening"):
+        png = charts_swim.render_card(summary, mode=mode)
+        assert png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 20000
