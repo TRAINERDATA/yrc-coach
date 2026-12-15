@@ -76,11 +76,17 @@ async def ingest_data(token: str, request: Request):
     if not isinstance(payload, dict):
         raise HTTPException(400, "JSON object or ##section text expected")
     workouts, metrics = ingest.parse_payload(payload)
+    swims_before = pipeline.swim_hours_today(user)
     nw = db.upsert_workouts(user["id"], workouts)
     nm = db.upsert_metrics(user["id"], metrics)
     db.save_raw_payload(user["id"], payload)  # 단축어 디버깅용 (마지막 1건만 보관)
     log.info("ingest %s: %d workouts, %d metric-days, %d bytes in %.1fs (parse %.1fs)", user["name"], nw, nm, len(body), t_body, _t.time() - t0 - t_body)
-    return {"ok": True, "workouts": nw, "metric_days": nm,
+    recaps = []
+    try:  # 오늘 새 수영 기록이 들어왔으면 정해진 브리핑 시간을 기다리지 않고 바로 알림
+        recaps = pipeline.recap_new_swims(user, swims_before)
+    except Exception:  # noqa: BLE001
+        log.exception("swim recap failed for %s", user["name"])
+    return {"ok": True, "workouts": nw, "metric_days": nm, "recap_sent": len(recaps),
             "runs": [{"start": w["start"], "km": w["distance_km"]} for w in workouts[-5:]],
             "hourly_hours": ingest.hourly_counts(payload)}
 

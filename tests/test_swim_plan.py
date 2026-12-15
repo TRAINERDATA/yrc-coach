@@ -82,3 +82,24 @@ def test_card_renders_morning_and_evening():
     for mode in ("morning", "evening"):
         png = charts_swim.render_card(summary, mode=mode)
         assert png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 20000
+
+
+def test_new_swim_today_is_recapped_once():
+    import os
+    os.environ.setdefault("DB_PATH", str(ROOT / "data" / "test_card.db"))
+    from datetime import datetime, timedelta
+    from app import config, db, pipeline
+    db.init()
+    u = db.add_user("즉시알림", "none", sport="swim", age=28)
+    today = config.local_today()
+    st = datetime(today.year, today.month, today.day, 0, 5)
+    row = {"start": st.isoformat(), "end": (st + timedelta(minutes=30)).isoformat(), "duration_s": 1800, "distance_km": 1.2,
+           "avg_hr": 140, "sport": "swim", "strokes": 1000, "energy_kcal": 400, "source": "shortcut_hourly", "raw": {}}
+    before = pipeline.swim_hours_today(u)
+    db.upsert_workouts(u["id"], [row])
+    sent = pipeline.recap_new_swims(u, before, send=False)
+    assert len(sent) == 1 and "1,200m" in sent[0] and "수영 기록 반영" in sent[0]
+    # 같은 데이터를 다시 보내면 (단축어 재실행) 또 알리지 않는다
+    before = pipeline.swim_hours_today(u)
+    db.upsert_workouts(u["id"], [row])
+    assert pipeline.recap_new_swims(u, before, send=False) == []

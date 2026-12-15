@@ -44,12 +44,14 @@ def _spl(w):  # strokes per length (25m)
 
 # ---------------- 분석 ----------------
 def build_summary(user: dict, today: date | None = None) -> dict:
-    today = today or date.today()
+    from . import config
+    today = today or config.local_today()  # 서버 시간대와 무관하게 한국 날짜
     max_hr = user.get("max_hr") or (220 - (user.get("age") or 30))
     sessions = db.workouts_since(user["id"], 56, sport="swim")
 
     def in_range(a, b):
-        lo, hi = today - timedelta(days=a), today - timedelta(days=b)
+        # 오늘 한 수영도 바로 집계되도록 오늘을 포함한다: (7, 0) = 오늘 포함 최근 7일
+        lo, hi = today - timedelta(days=a - 1), today - timedelta(days=b - 1)
         return [w for w in sessions if lo <= _day(w) < hi]
 
     last7, prev7, last28, last14, prev14 = in_range(7, 0), in_range(14, 7), in_range(28, 0), in_range(14, 0), in_range(28, 14)
@@ -414,4 +416,26 @@ def briefing_text(summary: dict, mode: str = "morning") -> str:
     L.append(tail)
     if sp["week_lines"]:
         L.append("남은 주: " + " · ".join(sp["week_lines"]))
+    return "\n".join(L)
+
+
+def recap_text(summary: dict, session: dict) -> str:
+    """수영 직후 단축어를 실행하면 바로 보내는 짧은 기록 확인 글."""
+    v, t = summary["volume"], summary["trend"]
+    d = session["date"]
+    L = [f"✅ 수영 기록 반영 · {int(d[5:7])}/{int(d[8:10])} ({summary['weekday']}) {session['time']}", _session_line(session)]
+    cmp = []
+    avg = t.get("pace100_last14_s")
+    if avg and session.get("pace100_s"):
+        diff = round(session["pace100_s"] - avg)
+        cmp.append("페이스 2주 평균과 같음" if diff == 0 else f"페이스 2주 평균보다 {abs(diff)}초 {'빠름' if diff < 0 else '느림'}")
+    if t.get("spl_last14") and session.get("spl"):
+        diff = round(session["spl"] - t["spl_last14"], 1)
+        if diff:
+            cmp.append(f"스트로크 {'+' if diff > 0 else ''}{diff}")
+    if cmp:
+        L.append(" · ".join(cmp))
+    L.append(f"최근 7일 {v['last7_m']:,}m · {v['sessions_last7']}회")
+    sp = session_plan(tomorrow_summary(summary))
+    L.append(f"내일: AM {plan_steps(sp['am'])[0]} / PM {plan_steps(sp['pm'])[0]}")
     return "\n".join(L)

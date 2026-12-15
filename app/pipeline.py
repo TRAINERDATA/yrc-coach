@@ -71,3 +71,41 @@ def run_evening(send: bool = True) -> list:
             log.exception("evening briefing failed for %s", u["name"])
             results.append({"user": u["name"], "error": str(e)})
     return results
+
+
+def swim_hours_today(user: dict) -> dict:
+    """오늘(한국 날짜) 수영 기록을 {시작 시각의 'YYYY-MM-DDTHH': 거리 m} 로. 새 기록 판별용."""
+    from . import config
+    today = config.local_today().isoformat()
+    return {w["start"][:13]: round((w.get("distance_km") or 0) * 1000)
+            for w in db.workouts_since(user["id"], 2, sport="swim") if w["start"][:10] == today}
+
+
+def recap_new_swims(user: dict, before: dict, send: bool = True) -> list:
+    """데이터 수신 직후 호출: 오늘 새로 들어온(또는 100m 이상 늘어난) 수영 세션을 바로 알려 준다.
+    정해진 시간의 아침·저녁 브리핑과 별개이며 그쪽 중복 방지 기록은 건드리지 않는다."""
+    if (user.get("sport") or "run") != "swim":
+        return []
+    after = swim_hours_today(user)
+    fresh = {k for k, m in after.items() if m >= before.get(k, 0) + 100}
+    if not fresh:
+        return []
+    from . import charts_swim, swim
+    summary = swim.build_summary(user)
+    sent = []
+    for s in summary.get("today_sessions") or []:
+        if f"{s['date']}T{s['time'][:2]}" not in fresh:
+            continue
+        text = swim.recap_text(summary, s)
+        if send:
+            png = None
+            try:
+                png = charts_swim.render_card(summary, mode="evening")
+            except Exception as e:  # noqa: BLE001
+                log.warning("recap card render failed for %s: %s", user["name"], e)
+            try:
+                notify.deliver(user, text, png=png)
+            except Exception as e:  # noqa: BLE001
+                log.exception("recap delivery failed for %s: %s", user["name"], e)
+        sent.append(text)
+    return sent
