@@ -227,17 +227,41 @@ def session_plan(summary: dict) -> dict:
         pm = "휴식 또는 스트레칭 (훈련량이 평소보다 많아서 하루는 쉬는 게 낫습니다)"
     if wd == 6:
         am = "휴식 (주 1회는 완전히 쉬어야 지방 연소 호르몬이 회복됩니다)"
+
+    # --- 최근 기록 기반 조정 (고정 로테이션 위에 덮어쓰기) ---
+    adjust = []
+    yesterday_hard = any((y.get("avg_hr") or 0) > fz[1] for y in summary.get("yesterday_sessions") or [])
+    load_high = v["sessions_last7"] >= 4 or (v.get("acwr") or 0) > 1.3
+    improving = bool(t.get("pace100_last14_s") and t.get("pace100_prev14_s")
+                     and t["pace100_last14_s"] <= t["pace100_prev14_s"] - 3)
+    if readiness == "good" and pm.startswith("인터벌"):
+        if yesterday_hard:
+            pm = f"지속 · 자유형/평영 교대 {base_m + 100}m · 심박 {fz[0]}~{fz[1]} (어제 강도가 높아 오늘은 인터벌 대신 지속)"
+            adjust.append("어제 심박이 높아 인터벌 보류")
+        elif load_high:
+            pm = f"지속 · 자유형 {base_m + 100}m 쉬지 않고 · 심박 {fz[0]}~{fz[1]} (최근 훈련량이 많아 인터벌 한 번 줄임)"
+            adjust.append("최근 4회 이상 또는 훈련량 급증 → 인터벌 보류")
+        elif improving and not beginner:
+            pm = pm.replace("100m×8", "100m×10")
+            adjust.append("최근 2주 페이스 향상 → 인터벌 2세트 추가")
+    if readiness == "good" and yesterday_hard and not pm.startswith(("인터벌", "지속", "장거리")) and wd != 6:
+        adjust.append("어제 강도 높음 → 오늘은 심박 대화 가능한 강도 유지")
+        am = f"지속 · 편한 페이스 {max(500, base_m - 200)}m · 심박 {fz[0]} 이하 (어제 고강도)"
+
     week_lines = []
     for d in range(wd + 1, 7):
         week_lines.append(f"{WEEKDAYS[d]} " + pm_by_day[d].split(" · ")[0])
-    return {"am": am, "pm": pm, "week_lines": week_lines, "base_m": base_m, "fat_zone": fz, "beginner": beginner}
+    return {"am": am, "pm": pm, "week_lines": week_lines, "base_m": base_m, "fat_zone": fz, "beginner": beginner,
+            "adjust": adjust}
 
 
 def tomorrow_summary(summary: dict) -> dict:
-    """저녁 브리핑용: 날짜만 내일로 바꾼 요약 (계획·식단 로테이션에 사용)."""
+    """저녁 브리핑용: 날짜만 내일로 바꾼 요약 (계획·식단 로테이션에 사용).
+    내일 기준 '어제'는 오늘이므로 어제 세션 자리에 오늘 세션을 넣는다."""
     s = dict(summary)
     t = date.fromisoformat(summary["date"]) + timedelta(days=1)
     s["date"], s["weekday"] = t.isoformat(), WEEKDAYS[t.weekday()]
+    s["yesterday_sessions"] = summary.get("today_sessions") or []
     return s
 
 
@@ -324,6 +348,8 @@ def briefing_text(summary: dict, mode: str = "morning") -> str:
     sp = session_plan(summary)
     lines.append(f"🌅 아침: {sp['am']}")
     lines.append(f"🌙 저녁: {sp['pm']}")
+    if sp.get("adjust"):
+        lines.append("🔧 조정: " + " / ".join(sp["adjust"]))
     if ef.get("spl"):
         trend = f" ({'+' if ef['delta'] >= 0 else ''}{ef['delta']} vs 2주 전)" if ef.get("delta") is not None else ""
         lines.append(f"🏊 효율: 25m당 {ef['spl']}스트로크{trend} → 목표 {ef['target']} · {ef['status']}")
