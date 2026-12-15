@@ -103,7 +103,33 @@ def build_summary(user: dict, today: date | None = None) -> dict:
         km = sum(w["distance_km"] for w in sessions if ws <= _day(w) < we)
         weeks.append({"label": f"{ws.month}/{ws.day}", "m": round(km * 1000)})
 
+    # 인터벌: 바퀴 샘플이 있는 최근 세션들 (최신순)
+    import json as _json
+    from . import intervals as _iv
+    iv_sessions = []
+    for w in sorted(last28, key=lambda x: x["start"], reverse=True):
+        raw = w.get("raw")
+        if isinstance(raw, str):
+            try:
+                raw = _json.loads(raw)
+            except ValueError:
+                raw = None
+        laps = (raw or {}).get("laps") if isinstance(raw, dict) else None
+        if not laps:
+            continue
+        lap_m = round(w["distance_km"] * 1000 / len(laps) / 12.5) * 12.5 or POOL_M
+        a = _iv.analyze(laps, lap_m if 20 <= lap_m <= 55 else POOL_M)
+        if a:
+            iv_sessions.append(dict(a, date=w["start"][:10], time=w["start"][11:16]))
+    iv = None
+    if iv_sessions:
+        last_iv = iv_sessions[0]
+        prev_iv = next((x for x in iv_sessions[1:] if x["rep_m"] == last_iv["rep_m"]), None)
+        iv = {"last": last_iv, "prev": prev_iv, "next": _iv.prescribe(last_iv, today.toordinal()),
+              "lines": _iv.analysis_lines(last_iv, prev_iv)}
+
     return {
+        "intervals": iv,
         "sport": "swim", "date": today.isoformat(), "weekday": WEEKDAYS[today.weekday()],
         "user": {k: user.get(k) for k in ("name", "goal", "weekly_days", "age", "weight_kg", "height_cm", "sex", "target_weight_kg", "activity", "diet_notes")} | {"max_hr": max_hr},
         "volume": {"last7_m": m7, "prev7_m": m_prev7, "last28_m": m28, "sessions_last7": len(last7), "sessions_last28": len(last28),
@@ -235,8 +261,13 @@ def session_plan(summary: dict) -> dict:
 
     # --- 최근 기록 기반 조정 (고정 로테이션 위에 덮어쓰기) ---
     adjust = []
-    yesterday_hard = any((y.get("avg_hr") or 0) > fz[1] for y in summary.get("yesterday_sessions") or [])
-    load_high = v["sessions_last7"] >= 4 or (v.get("acwr") or 0) > 1.3
+    # 고강도 = 평균 심박이 최대심박의 82% 이상 (인터벌을 자주 하는 사람의 평소 세션까지 막지 않도록)
+    hard_hr = (summary["fitness"].get("max_hr") or fz[1] / 0.75) * 0.82
+    yesterday_hard = any((y.get("avg_hr") or 0) >= hard_hr for y in summary.get("yesterday_sessions") or [])
+    nxt = (summary.get("intervals") or {}).get("next")
+    if nxt and readiness == "good" and pm.startswith(("인터벌", "자유형 집중", "피라미드")):
+        pm = nxt["text"]  # 지난 인터벌 결과로 짠 세트
+    load_high = (v.get("acwr") or 0) > 1.3  # 횟수가 아니라 평소 대비 급증 여부로 판단 (매일 수영하는 사람을 막지 않도록)
     improving = bool(t.get("pace100_last14_s") and t.get("pace100_prev14_s")
                      and t["pace100_last14_s"] <= t["pace100_prev14_s"] - 3)
     if readiness == "good" and pm.startswith("인터벌"):
@@ -245,8 +276,8 @@ def session_plan(summary: dict) -> dict:
             adjust.append("전날 심박이 높아 인터벌 보류")
         elif load_high:
             pm = f"지속 · 자유형 {base_m + 100}m 쉬지 않고 · 심박 {fz[0]}~{fz[1]} (최근 훈련량이 많아 인터벌 한 번 줄임)"
-            adjust.append("최근 4회 이상 또는 훈련량 급증 → 인터벌 보류")
-        elif improving and not beginner:
+            adjust.append("훈련량이 평소보다 급증 → 인터벌 보류")
+        elif improving and not beginner and not nxt:
             pm = pm.replace("100m×8", "100m×10")
             adjust.append("최근 2주 페이스 향상 → 인터벌 2세트 추가")
     if readiness == "good" and yesterday_hard and not pm.startswith(("인터벌", "지속", "장거리")) and wd != 6:
@@ -257,7 +288,7 @@ def session_plan(summary: dict) -> dict:
     for d in range(wd + 1, 7):
         week_lines.append(f"{WEEKDAYS[d]} " + pm_by_day[d].split(" · ")[0])
     return {"am": am, "pm": pm, "week_lines": week_lines, "base_m": base_m, "fat_zone": fz, "beginner": beginner,
-            "adjust": adjust}
+            "adjust": adjust, "interval_today": pm.startswith("인터벌")}
 
 
 def tomorrow_summary(summary: dict) -> dict:
@@ -317,6 +348,48 @@ def clip(s: str, width: int) -> str:
     return s
 
 
+def interval_lines(summary: dict, with_next: bool = True) -> list:
+    """브리핑 글의 인터벌 구역. 인터벌 기록이 없으면 빈 목록."""
+    iv = summary.get("intervals")
+    if not iv:
+        return []
+    a = iv["last"]
+    L = [f"▍인터벌 분석 · {int(a['date'][5:7])}/{int(a['date'][8:10])}"] + iv["lines"]
+    if with_next:
+        n = iv["next"]
+        L += ["", f"▍다음 인터벌 · {n['method']} 방식", f"워밍업 {n['warmup_m']}m → {n['main']} → 쿨다운 100m",
+              f"규칙: {n['rule']}", f"이유: {n['why']}", f"대안 · {n['alt']}"]
+    return L
+
+
+def score(summary: dict) -> dict:
+    """훈련 점수 (0~100) 와 구성 요소. 각 요소도 0~100."""
+    v, t, u = summary["volume"], summary["trend"], summary["user"]
+    parts = []
+    goal_days = u.get("weekly_days") or 4
+    parts.append(("꾸준함", min(100, round(v["sessions_last7"] / goal_days * 100)), f"최근 7일 {v['sessions_last7']}회 / 목표 {goal_days}회"))
+    acwr = v.get("acwr")
+    if acwr:
+        bal = 100 if 0.8 <= acwr <= 1.3 else max(30, round(100 - abs(acwr - (0.8 if acwr < 0.8 else 1.3)) * 140))
+        parts.append(("훈련량 균형", bal, f"평소의 {round(acwr * 100)}%"))
+    if t.get("pace100_last14_s") and t.get("pace100_prev14_s"):
+        d = t["pace100_last14_s"] - t["pace100_prev14_s"]
+        parts.append(("페이스 추세", max(30, min(100, round(75 - d * 2.5))), f"2주 평균 {'-' if d < 0 else '+'}{abs(round(d))}초"))
+    if t.get("spl_last14") and t.get("spl_prev14"):
+        d = t["spl_last14"] - t["spl_prev14"]
+        parts.append(("스트로크 효율", max(30, min(100, round(75 - d * 12))), f"25m당 {t['spl_last14']}"))
+    iv = summary.get("intervals")
+    if iv:
+        a = iv["last"]
+        parts.append(("인터벌 페이스 유지", max(30, min(100, round(100 - max(0, a["fade_pct"]) * 3 - a["cv_pct"] * 2))),
+                      f"후반 {'+' if a['fade_s'] >= 0 else ''}{round(a['fade_s'])}초"))
+    total = round(sum(p[1] for p in parts) / len(parts)) if parts else 0
+    if summary["recovery"]["readiness"] != "good":
+        total = min(total, 69)
+    label = "최적" if total >= 85 else ("좋음" if total >= 70 else ("보통" if total >= 55 else "주의"))
+    return {"total": total, "label": label, "parts": [{"name": n, "value": val, "note": note} for n, val, note in parts]}
+
+
 def _session_line(y: dict) -> str:
     s = f"{y['m']:,}m · {y['time_min']}분 · 100m {y['pace100']}"
     if y.get("avg_hr"):
@@ -356,6 +429,9 @@ def briefing_text(summary: dict, mode: str = "morning") -> str:
         else:
             L.append("아직 들어온 수영 기록이 없습니다 (단축어 전송 후 반영)")
         L.append("")
+        ivl = interval_lines(summary, with_next=False)
+        if ivl and summary["intervals"]["last"]["date"] == d:
+            L += ivl + [""]
         L.append("▍내일의 세트")
         L += _plan_lines("AM", sp["am"]) + _plan_lines("PM", sp["pm"])
         if sp.get("adjust"):
@@ -373,7 +449,8 @@ def briefing_text(summary: dict, mode: str = "morning") -> str:
     _mon = _t - timedelta(days=_t.weekday())
     _active = {x["date"] for x in (summary.get("recent_sessions") or [])}
     n_week = sum(1 for i in range(7) if (_mon + timedelta(days=i)).isoformat() in _active)
-    status = f"{ready} · 이번 주 {n_week}/7일"
+    sc = score(summary)
+    status = f"훈련 점수 {sc['total']} ({sc['label']}) · {ready} · 이번 주 {n_week}/7일"
     if (summary.get("streak_days") or 0) >= 2:
         status += f" · {summary['streak_days']}일 연속"
     if r["flags"]:
@@ -394,6 +471,9 @@ def briefing_text(summary: dict, mode: str = "morning") -> str:
     if sp.get("adjust"):
         L.append("조정: " + " / ".join(sp["adjust"]))
     L.append("")
+    ivl = interval_lines(summary)
+    if ivl:
+        L += ivl + [""]
     L.append("▍포커스")
     if ef.get("spl"):
         trend = f" ({'+' if ef['delta'] >= 0 else ''}{ef['delta']})" if ef.get("delta") is not None else ""
@@ -436,6 +516,9 @@ def recap_text(summary: dict, session: dict) -> str:
     if cmp:
         L.append(" · ".join(cmp))
     L.append(f"최근 7일 {v['last7_m']:,}m · {v['sessions_last7']}회")
+    iv = summary.get("intervals")
+    if iv and iv["last"]["date"] == session["date"] and iv["last"]["time"][:2] == session["time"][:2]:
+        L += [""] + interval_lines(summary) + [""]
     sp = session_plan(tomorrow_summary(summary))
     L.append(f"내일: AM {plan_steps(sp['am'])[0]} / PM {plan_steps(sp['pm'])[0]}")
     return "\n".join(L)

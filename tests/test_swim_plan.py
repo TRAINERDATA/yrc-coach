@@ -34,7 +34,7 @@ def test_hard_yesterday_replaces_interval():
 
 
 def test_high_load_replaces_interval():
-    p = swim.session_plan(_summary("2026-12-14", sessions7=5))
+    p = swim.session_plan(_summary("2026-12-14", acwr=1.4))
     assert p["pm"].startswith("지속")
 
 
@@ -103,3 +103,55 @@ def test_new_swim_today_is_recapped_once():
     before = pipeline.swim_hours_today(u)
     db.upsert_workouts(u["id"], [row])
     assert pipeline.recap_new_swims(u, before, send=False) == []
+
+
+def _interval_laps(reps=12, lap=33.0, rest=20, drift=0.0, ends=False):
+    """워밍업 300m 연속 + 50m×reps (휴식 rest초). drift = 반복마다 바퀴가 느려지는 초."""
+    laps, t = [], 0.0
+    for _ in range(12):
+        laps.append([round(t), 38.0 if ends else None, 20]); t += 38
+    t += 25
+    for k in range(reps):
+        d = lap + drift * k
+        for _ in range(2):
+            laps.append([round(t), round(d, 1) if ends else None, 19]); t += d
+        t += rest
+    return laps
+
+
+def test_interval_analysis_finds_reps_rest_and_fade():
+    from app import intervals
+    for ends in (False, True):  # 종료 시각이 없어도(추정) 있어도(정확) 같은 구조를 찾는다
+        a = intervals.analyze(_interval_laps(drift=1.0, ends=ends))
+        assert a["rep_m"] == 50 and a["n"] == 12 and a["warmup_m"] == 300 and a["approx"] is (not ends)
+        assert 17 <= a["avg_rest_s"] <= 23
+        assert a["best"]["no"] == 1 and a["worst"]["no"] == 12 and a["fade_pct"] >= 6 and a["bad"] >= 1
+        nxt = intervals.prescribe(a)
+        assert nxt["method"] == "USRPT" and "50m×12" in nxt["main"]
+    steady = intervals.analyze(_interval_laps(drift=0.0))
+    assert steady["bad"] == 0 and abs(steady["fade_pct"]) < 3
+    assert intervals.prescribe(steady)["method"] == "CSS" and "100m×" in intervals.prescribe(steady)["main"]
+    assert intervals.analyze([[i * 40, None, 20] for i in range(40)]) is None  # 쉬지 않고 돈 세션은 인터벌 아님
+
+
+def test_ingest_keeps_laps_and_summary_reports_intervals():
+    import os
+    os.environ.setdefault("DB_PATH", str(ROOT / "data" / "test_card.db"))
+    from datetime import datetime, timedelta
+    from app import config, db, ingest
+    db.init()
+    today = config.local_today()
+    base = datetime(today.year, today.month, today.day, 1, 0)
+    laps = _interval_laps(drift=1.0, ends=True)
+    iso = lambda s: (base + timedelta(seconds=s)).isoformat() + "+09:00"  # noqa: E731
+    payload = {"hourly": {"swim_dates": iso(0), "swim_values": "900",
+                          "strokes_dates": "\n".join(iso(x[0]) for x in laps), "strokes_values": "\n".join("19" for _ in laps),
+                          "strokes_ends": "\n".join(iso(x[0] + x[1]) for x in laps)}}
+    w, _ = ingest.parse_payload(payload)
+    assert len(w) == 1 and len(w[0]["raw"]["laps"]) == len(laps) and w[0]["raw"]["laps"][0][1] == 38.0
+    u = db.add_user("인터벌", "none", sport="swim", age=28)
+    db.upsert_workouts(u["id"], w)
+    s = swim.build_summary(u)
+    assert s["intervals"]["last"]["n"] == 12 and s["intervals"]["next"]["method"] == "USRPT"
+    text = swim.briefing_text(s)
+    assert "인터벌 분석" in text and "다음 인터벌" in text

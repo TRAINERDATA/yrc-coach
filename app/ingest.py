@@ -373,8 +373,16 @@ def parse_hourly(payload: dict) -> list:
         out.sort()
         return out
 
+    # (선택) 바퀴 종료 시각: ##strokes_ends 를 strokes_dates 와 같은 순서로 보내면 바퀴 시간·휴식이 정확해진다
+    stroke_ends = {}
+    sd, se = lines(h.get("strokes_dates")), lines(h.get("strokes_ends") or h.get("strokes_end"))
+    if sd and len(sd) == len(se):
+        for d_, e_ in zip(sd, se):
+            a_, b_ = parse_dt(d_), parse_dt(e_)
+            if a_ and b_ and 5 <= (b_ - a_).total_seconds() <= 300:
+                stroke_ends[a_] = b_
     payload.setdefault("_swim", {"swim": swim, "strokes": strokes, "hr_samples": hr_samples, "hr_raw_mode": hr_raw_mode, "energy": energy,
-                                 "stroke_points": points("strokes", _num), "hr_points": points("hr", _num)})
+                                 "stroke_points": points("strokes", _num), "hr_points": points("hr", _num), "stroke_ends": stroke_ends})
 
     run_hours = sorted(k for k, v in speed.items() if v >= 5.5)
     runs, block = [], []
@@ -469,7 +477,11 @@ def parse_swim_hourly(payload: dict) -> list:
             avg_hr = round(sum(span_hr) / len(span_hr), 1) if span_hr else None
             max_hr = max(span_hr) if span_hr else None
             method, lengths = "lap_samples", len(laps)
+            ends = sw.get("stroke_ends") or {}
+            # 인터벌 분석용: [시작부터의 초, 바퀴 소요 초(종료 시각이 온 경우만), 스트로크 수]
+            lap_rows = [[round((t - start).total_seconds()), round((ends[t] - t).total_seconds(), 1) if t in ends else None, v] for t, v in laps]
         else:
+            lap_rows = None
             start = h0
             samples = [x for k in hours for x in hr_samples.get(k, [])] if raw_mode else []
             if len(samples) >= 30:
@@ -488,7 +500,7 @@ def parse_swim_hourly(payload: dict) -> list:
             "avg_hr": avg_hr, "max_hr": max_hr, "cadence": None, "sport": "swim",
             "strokes": round(st) if st else None, "energy_kcal": round(kcal) if kcal else None, "elev_gain_m": None,
             "source": "shortcut_hourly",
-            "raw": {"hours": hours, "method": method, "lengths": lengths, "meters": round(meters)},
+            "raw": {"hours": hours, "method": method, "lengths": lengths, "meters": round(meters), "laps": lap_rows},
         })
     return out
 
