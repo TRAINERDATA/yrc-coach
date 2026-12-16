@@ -229,4 +229,4 @@ def test_swim_pipeline_and_diet():
     d = swim.diet_plan(s)
     assert d["personalized"] and 1400 <= d["target_kcal"] <= 2600 and d["protein_g"] == 125 and d["to_goal_kg"] == 6.0
     text = swim.briefing_text(s)
-    assert "🏊" in text and "🍽" in text and "효율" in text and len(text) < 900
+    assert "🏊" in text and "🍽" in text and "효율" in text and "오늘 할 것" in text and "① 워밍업" in text

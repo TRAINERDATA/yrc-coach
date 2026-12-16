@@ -99,8 +99,8 @@ def recap_new_swims(user: dict, before: dict, send: bool = True) -> list:
         text = swim.recap_text(summary, s)
         if send:
             png = None
-            try:
-                png = charts_swim.render_card(summary, mode="evening")
+            try:  # 인터벌 기록이 있으면 구간별 분석 카드, 없으면 다음 훈련 카드
+                png = charts_swim.render_analysis_card(summary, s["date"]) or charts_swim.render_card(summary, mode="evening")
             except Exception as e:  # noqa: BLE001
                 log.warning("recap card render failed for %s: %s", user["name"], e)
             try:
